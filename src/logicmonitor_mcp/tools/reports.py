@@ -104,7 +104,7 @@ def register(mcp: FastMCP, client_factory: Callable[[], LogicMonitorClient | Non
             return e.to_envelope()
 
     @mcp.tool(
-        annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False),
+        annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True),
         meta={"category": "reports", "tags": ["reports", "summary"]},
     )
     async def logicmonitor_get_report_summary(report_id: RecordId, offset: Offset = 0) -> str:
@@ -112,7 +112,7 @@ def register(mcp: FastMCP, client_factory: Callable[[], LogicMonitorClient | Non
         return await _summary(client_factory(), "/report/reports", report_id, offset)
 
     @mcp.tool(
-        annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False),
+        annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True),
         meta={"category": "reports", "tags": ["reports", "groups"]},
     )
     async def logicmonitor_get_report_group_summary(group_id: RecordId, offset: Offset = 0) -> str:
