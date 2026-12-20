@@ -135,7 +135,7 @@ Connect your MCP client with:
 
 ## Tool List
 
-**13 tools.** Originally matched the 15 LogicMonitor API endpoints registered under this integration in MSPbots (`sys_integration` subject_code `LOGICMONITOR`); `get_device_datasource_instances` and `get_device_datasource_instance_alertsettings` were removed after intent-matching testing found their instance-ID drill-down (device → DataSource → instance → alertsettings) added confusion without a clear caller need — the remaining `get_device_datasource_data` still covers actual collected metrics. All tools are read-only (`readOnlyHint=True`); there are no write/delete tools in this service.
+**15 tools.** Two [v3 report summaries](https://www.logicmonitor.com/swagger-ui-master/api-v3/dist/swagger.json) (checked 2026-12-21) match IDs and names against the original 50-item page. Originally matched the 15 LogicMonitor API endpoints registered under this integration in MSPbots (`sys_integration` subject_code `LOGICMONITOR`); `get_device_datasource_instances` and `get_device_datasource_instance_alertsettings` were removed after intent-matching testing found their instance-ID drill-down (device → DataSource → instance → alertsettings) added confusion without a clear caller need — the remaining `get_device_datasource_data` still covers actual collected metrics. All tools are read-only (`readOnlyHint=True`); there are no write/delete tools in this service.
 
 Pagination: `size` defaults to **50** and is server-side clamped to a hard cap of **1000** — LogicMonitor's own documented/enforced maximum for this parameter (values above 1000 are silently clamped by LogicMonitor itself; requesting more never errors, it just returns at most 1000). Independent of that, any single tool response is capped at 20,000 characters — if a page of results would exceed it, the response is truncated with `truncated`/`original_count` fields rather than returned in full.
 
@@ -173,6 +173,8 @@ Pagination: `size` defaults to **50** and is server-side clamped to a hard cap o
 
 | Tool | Function | Parameters |
 |---|---|---|
+| `logicmonitor_get_report_summary` | Visible report ID and name | `report_id`, `offset=0` |
+| `logicmonitor_get_report_group_summary` | Visible report group ID and name | `group_id`, `offset=0` |
 | `logicmonitor_get_reports` | List reports | `size=50` (max 1000), `offset=0`, `filter?`, `fields?` |
 | `logicmonitor_get_report_groups` | List report groups | `size=50` (max 1000), `offset=0`, `filter?` |
 
@@ -246,5 +248,5 @@ A parameterized call:
 
 ## Known Gaps / Not Yet Verified
 
-- Not yet tested against a live LogicMonitor portal — only protocol-level verification (health check, 401 on missing/partial headers, `tools/list` returning all 13 tools, unit-tested error-code mapping) has been done so far.
+- Not yet tested against a live LogicMonitor portal — only protocol-level verification (health check, 401 on missing/partial headers, `tools/list` returning all 15 tools, unit-tested error-code mapping) has been done so far.
 - Tool coverage originally matched MSPbots' existing 15 registered LogicMonitor API entries; 2 were removed post intent-matching testing (see Tool List above). Coverage does not extend to the full LogicMonitor REST API surface (which additionally covers write operations, dashboards, websites, collectors, and LogicModules) — expand on request if broader coverage is needed.

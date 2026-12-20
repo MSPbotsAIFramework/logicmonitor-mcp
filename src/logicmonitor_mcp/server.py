@@ -18,7 +18,11 @@ _gateway_creds_var: contextvars.ContextVar[tuple[str, str, str] | None] = contex
     "logicmonitor_gateway_creds", default=None
 )
 
-REQUIRED_HEADERS = ["X-LogicMonitor-Company", "X-LogicMonitor-Access-Id", "X-LogicMonitor-Access-Key"]
+REQUIRED_HEADERS = [
+    "X-LogicMonitor-Company",
+    "X-LogicMonitor-Access-Id",
+    "X-LogicMonitor-Access-Key",
+]
 
 
 def get_client_from_context() -> LogicMonitorClient | None:
@@ -104,7 +108,7 @@ def create_mcp_server(settings: Settings) -> FastMCP:
             "monitored on it, then logicmonitor_get_device_datasource_data to "
             "pull that DataSource's collected data points. Before treating a "
             "missing alert as a false negative, check logicmonitor_get_sdts — "
-            "it may be suppressed by an active maintenance window. All 13 "
+            "it may be suppressed by an active maintenance window. All 15 "
             "tools are read-only queries; there are no write/delete tools in "
             "this service."
         ),

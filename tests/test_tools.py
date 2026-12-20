@@ -23,6 +23,8 @@ EXPECTED_TOOLS = {
     "logicmonitor_get_users": set(),
     "logicmonitor_get_roles": set(),
     "logicmonitor_get_reports": set(),
+    "logicmonitor_get_report_summary": {"report_id"},
+    "logicmonitor_get_report_group_summary": {"group_id"},
     "logicmonitor_get_report_groups": set(),
     "logicmonitor_get_sdts": set(),
 }
@@ -75,3 +77,42 @@ def test_error_envelope_mapping(status_code, expected_code, expected_retryable):
     assert envelope["error"]["code"] == expected_code
     assert envelope["error"]["retryable"] is expected_retryable
     assert envelope["error"]["message"] == "boom"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/report/reports", "/report/groups"])
+@pytest.mark.parametrize(
+    "mode", ["direct", "legacy", "hidden", "renamed", "wrong", "error", "outside"]
+)
+async def test_visible_summary(path, mode):
+    import json
+    from unittest.mock import AsyncMock, call
+
+    from logicmonitor_mcp.tools.reports import _summary
+
+    row = {"id": 1, "name": "Monthly", "description": "omit"}
+    items = [row]
+    if mode == "outside":
+        items = [{}] * 50 + items
+    listing = {"items": [] if mode == "hidden" else items}
+    if mode == "legacy":
+        listing = {"status": 0, "data": listing}
+    detail = {**row}
+    if mode == "wrong":
+        detail["id"] = True
+    if mode == "renamed":
+        detail["name"] = "Other"
+    client = AsyncMock()
+    client.get.side_effect = [
+        listing,
+        LogicMonitorError(403, "omit") if mode == "error" else detail,
+    ]
+    result = json.loads(await _summary(client, path, 1, 30))
+    if mode in ("legacy", "direct"):
+        assert result == {"id": 1, "name": "Monthly"}
+    else:
+        assert "error" in result and "omit" not in str(result)
+    expected = [call(path, params={"size": 50, "offset": 30})]
+    if mode not in ("hidden", "outside"):
+        expected.append(call(path + "/1", params={"v": 3}))
+    assert client.get.await_args_list == expected
