@@ -18,6 +18,19 @@ Offset = Annotated[
 ]
 
 
+def _payload(response: object) -> dict | None:
+    if not isinstance(response, dict):
+        return None
+    if "status" in response:
+        status = response["status"]
+        if not ((type(status) is int and status in (0, 200)) or status == "200"):
+            return None
+        if "data" not in response:
+            return None
+    payload = response.get("data", response)
+    return payload if isinstance(payload, dict) else None
+
+
 async def _summary(client: LogicMonitorClient | None, route: str, key: int, offset: int) -> str:
     if client is None:
         return NO_TOKEN
@@ -25,9 +38,7 @@ async def _summary(client: LogicMonitorClient | None, route: str, key: int, offs
     try:
         # Keep legacy list semantics; only the detail endpoint opts into v3.
         page = await client.get(route, params={"size": DEFAULT_PAGE_SIZE, "offset": offset})
-        if not isinstance(page, dict) or page.get("status", 0) != 0:
-            return missing
-        data = page.get("data", page)
+        data = _payload(page)
         items = data.get("items") if isinstance(data, dict) else None
         if not isinstance(items, list):
             return missing
@@ -38,7 +49,7 @@ async def _summary(client: LogicMonitorClient | None, route: str, key: int, offs
         ]
         if len(matches) != 1 or not isinstance(matches[0].get("name"), str):
             return missing
-        detail = await client.get(f"{route}/{key}", params={"v": 3})
+        detail = _payload(await client.get(f"{route}/{key}", params={"v": 3}))
         if (
             not isinstance(detail, dict)
             or type(detail.get("id")) is not int

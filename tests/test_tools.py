@@ -116,3 +116,28 @@ async def test_visible_summary(path, mode):
     if mode not in ("hidden", "outside"):
         expected.append(call(path + "/1", params={"v": 3}))
     assert client.get.await_args_list == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/report/reports", "/report/groups"])
+@pytest.mark.parametrize("detail", [False, True])
+@pytest.mark.parametrize("status", [0, 200, "200", False, True, 200.0, "0", " 200", 403, None])
+async def test_summary_status(path, detail, status):
+    import json
+    from unittest.mock import AsyncMock
+
+    from logicmonitor_mcp.tools.reports import _summary
+
+    row = {"id": 7, "name": "Report", "description": "excluded"}
+    page = {"items": [row]}
+    client = AsyncMock()
+    client.get.side_effect = [
+        {"status": 200 if detail else status, "data": page},
+        {"status": status, "data": row} if detail else row,
+    ]
+    result = json.loads(await _summary(client, path, 7, 0))
+    if (type(status) is int and status in (0, 200)) or status == "200":
+        assert result == {"id": 7, "name": "Report"}
+    else:
+        assert "error" in result and client.get.await_count == 1 + int(detail)
+    assert "excluded" not in str(result)
