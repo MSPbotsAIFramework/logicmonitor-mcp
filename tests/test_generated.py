@@ -8,7 +8,12 @@ from urllib.parse import quote
 
 import httpx
 import pytest
-from mcp.server.fastmcp import FastMCP
+try:
+    from mcp.server.fastmcp import FastMCP
+    _V1 = True
+except ImportError:  # standalone fastmcp>=2 (async registry accessors)
+    from fastmcp import FastMCP
+    _V1 = False
 
 from logicmonitor_mcp.tools import generated as G
 from logicmonitor_mcp.tools.generated_ops import OPS
@@ -120,7 +125,7 @@ def _args(op):
 
 _GRANT = {"fn": lambda n: True}
 _APP = FastMCP("t")
-G.register(_APP, FACTORY, check_grant=lambda n: _GRANT["fn"](n))
+G.register(_APP, FACTORY, check_grant=lambda n: _GRANT["fn"](n), served=("read", "restricted_read", "write", "high_risk"))
 
 
 def _app(grant=lambda n: True):
@@ -129,8 +134,22 @@ def _app(grant=lambda n: True):
     return _APP
 
 
+async def _get_tool(app, name):
+    return app._tool_manager.get_tool(name) if _V1 else await app.get_tool(name)
+
+
+async def _names(app):
+    return [t.name for t in (app._tool_manager.list_tools() if _V1 else await app.list_tools())]
+
+
+def _ann_get(tool, camel):
+    a = tool.annotations
+    snake = "".join("_" + c.lower() if c.isupper() else c for c in camel)
+    return getattr(a, snake) if hasattr(a, snake) else getattr(a, camel, None)
+
+
 def _text(res):
-    content = res[0] if isinstance(res, tuple) else res
+    content = getattr(res, "content", None) or (res[0] if isinstance(res, tuple) else res)
     return "\n".join(getattr(c, "text", str(c)) for c in content)
 
 
@@ -162,9 +181,14 @@ async def test_tool(name):
             assert not (p.get("local") and p["wire"] in req.url.params), p["wire"]
             continue
         v = _val(p)
+        if isinstance(v, dict):  # deepObject: {"k": "v"} -> wire[k]=v, never a Python repr
+            assert req.url.params.get_list(f'{p["wire"]}[k]') == ["v"], (p["wire"], str(req.url))
+            assert p["wire"] not in req.url.params, p["wire"]
+            continue
         got = req.url.params.get_list(p["wire"])
         if isinstance(v, list):
-            want = [",".join(str(x) for x in v)] if p.get("csv") else [str(x) for x in v]
+            sv = ["true" if x is True else "false" if x is False else str(x) for x in v]
+            want = [",".join(sv)] if p.get("csv") else sv
         elif isinstance(v, bool):
             want = ["true" if v else "false"]
         else:
@@ -190,12 +214,12 @@ async def test_tool(name):
 async def test_gating_and_meta(name):
     op = BY[name]
     app = _app(grant=None)
-    tool = app._tool_manager.get_tool(name)
+    tool = await _get_tool(app, name)
     gated = True
     assert tool.meta["requiresExplicitGrant"] is gated
-    assert tool.annotations.readOnlyHint is (op["cls"] in ("read", "restricted_read"))
+    assert _ann_get(tool, "readOnlyHint") is (op["cls"] in ("read", "restricted_read"))
     if op["method"] == "DELETE":
-        assert tool.annotations.destructiveHint is True
+        assert _ann_get(tool, "destructiveHint") is True
     if not gated:
         return
     with respx.mock(assert_all_called=False) as mock:
@@ -223,12 +247,35 @@ async def test_error_envelope(name):
                 return_value=httpx.Response(status, json={"message": "boom"}))
             data = json.loads(_text(await app.call_tool(name, _args(op))))
         assert data["error"]["code"] == code and data["error"]["http_status"] == status
-        assert data["error"]["retryable"] is (status != 404 and op["method"] == "GET")
+        assert data["error"]["retryable"] is (status != 404 and (op["method"] == "GET" or False) and op["cls"] not in ("write", "high_risk"))
 
 
-def test_registry_complete_and_unique():
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exc_cls", [httpx.ConnectError, httpx.ReadTimeout])
+async def test_network_error_returns_envelope(monkeypatch, exc_cls):
+    """Network errors / timeouts never surface as a bare ToolError: upstream_error envelope, writes never retryable."""
     app = _app()
-    names = [t.name for t in app._tool_manager.list_tools()]
+
+    async def boom(client, request, **kw):
+        raise exc_cls("boom", request=request)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", boom)
+    seen = set()
+    for op in OPS:
+        write = op["cls"] in ("write", "high_risk")
+        if write in seen or (write is False and op["method"] != "GET" and not False):
+            continue
+        seen.add(write)
+        data = json.loads(_text(await app.call_tool(op["name"], _args(op))))
+        assert data["error"]["code"] == "upstream_error"
+        assert data["error"]["retryable"] is (not write)
+    assert seen == {True, False}
+
+
+@pytest.mark.asyncio
+async def test_registry_complete_and_unique():
+    app = _app()
+    names = await _names(app)
     assert len(OPS) == len(BY)
     assert set(BY) <= set(names)
 
@@ -258,8 +305,9 @@ async def test_path_param_injection_rejected():
         assert route.call_count == 0
 
 
-def test_default_registration_hides_gated_tools():
+@pytest.mark.asyncio
+async def test_default_registration_hides_gated_tools():
     app = FastMCP("t")
     G.register(app, FACTORY)  # no grant gate -> nothing generated is visible (reads included)
-    names = {t.name for t in app._tool_manager.list_tools()}
+    names = set(await _names(app))
     assert names == set()
