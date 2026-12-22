@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import hashlib
+import json
 import hmac
 import time
 from typing import Any
@@ -111,7 +112,26 @@ class LogicMonitorClient:
     async def get(self, path: str, params: dict | None = None) -> Any:
         return await self._request("GET", path, params=params)
 
-    async def _request(self, method: str, path: str, params: dict | None = None) -> Any:
+    async def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict | None = None,
+        json_body: Any = None,
+        headers: dict[str, str] | None = None,
+        **_unused: Any,
+    ) -> Any:
+        """Generic call for spec-generated tools; the signed body is exactly the bytes sent."""
+        if not path.startswith("/"):
+            raise LogicMonitorError(400, "Invalid path")
+        body = None if json_body is None else json.dumps(json_body, separators=(",", ":"), ensure_ascii=False)
+        return await self._request(method, path, params=params, body=body, extra_headers=headers)
+
+    async def _request(
+        self, method: str, path: str, params: dict | None = None, body: str | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> Any:
         client = _get_http_client()
         target = f"{self._base_url}{path}"
         clean = self._clean_params(params)
@@ -122,22 +142,26 @@ class LogicMonitorClient:
             # recomputed on every attempt — reusing an earlier attempt's
             # header would carry a stale timestamp and LogicMonitor would
             # reject it with a 401.
-            auth_header = _lmv1_auth_header(self._access_id, self._access_key, method, path)
+            auth_header = _lmv1_auth_header(self._access_id, self._access_key, method, path, body or "")
             headers = {
+                **(extra_headers or {}),
                 "Authorization": auth_header,
                 "Content-Type": "application/json",
                 "Accept": "application/json",
             }
             try:
-                resp = await client.request(method, target, params=clean, headers=headers)
+                resp = await client.request(
+                    method, target, params=clean, headers=headers,
+                    **({} if body is None else {"content": body.encode("utf-8")}),
+                )
             except httpx.RequestError as e:
                 last_exc = e
-                if attempt < _MAX_RETRIES:
+                if attempt < _MAX_RETRIES and method == "GET":
                     await asyncio.sleep(min(2**attempt, _MAX_BACKOFF_SECONDS))
                     continue
                 raise LogicMonitorError(0, f"{e or type(e).__name__} (url={target})") from e
 
-            if resp.status_code in _RETRYABLE_STATUS and attempt < _MAX_RETRIES:
+            if resp.status_code in _RETRYABLE_STATUS and attempt < _MAX_RETRIES and (method == "GET" or resp.status_code == 429):
                 await asyncio.sleep(self._retry_delay(resp, attempt))
                 continue
 
