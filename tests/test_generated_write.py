@@ -543,3 +543,19 @@ async def test_secret_tools_return_long_values_whole(upstream, name, args, doc):
     upstream(lambda r: httpx.Response(200, json=doc))
     out = await call(name, args)
     assert ("T" * 2500 in out) or ("K" * 2500 in out)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arg", [{"filter": 'value~"h*"'}, {"fields": "name,display"}])
+async def test_property_lists_refuse_bare_value_and_display(upstream, arg):
+    seen = []
+    upstream(lambda r: seen.append(r) or httpx.Response(200, json={"total": 0, "items": []}))
+    out = await call("logicmonitor_get_device_property_list", {"device_id": "1", **arg})
+    assert "withheld" in out and not seen
+
+
+@pytest.mark.asyncio
+async def test_property_create_without_id_is_not_reported_unknown(upstream):
+    upstream(lambda r: httpx.Response(200, json={"name": "site", "type": "custom", "value": "hq", "inheritList": []}))
+    out = await call("logicmonitor_add_device_property", {"device_id": "1", "body": {"name": "site", "value": "hq"}})
+    assert UNKNOWN not in out and "Result unknown" not in out

@@ -47,7 +47,8 @@ async def guard(op: dict, kw: dict, client) -> str | None:
         if p["loc"] != "query" or p["wire"] not in _FIELD_PARAMS or not isinstance(v, str):
             continue
         for name in _names(p["wire"], v.lstrip("+-") if p["wire"] == "sort" else v):
-            if _withheld(name.strip("+-")):
+            bare = name.strip("+-").lower()
+            if _withheld(name.strip("+-")) or (re.search(r"/properties(/\{[^}]+\})?$", op["path"]) and bare.split(".")[-1] in ("value", "display")):
                 return G.error_envelope("invalid_argument", f"'{name}' is withheld by this server (secrets, scripts, configuration "
                                         f"text and custom properties); remove it from {p['wire']}.")
     return None

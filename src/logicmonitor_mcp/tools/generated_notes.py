@@ -17,7 +17,9 @@ _ADDS = frozenset(
 )
 ADDITIVE = _ADDS
 # LogicMonitor answers a create with the new record, whose id is what the caller needs to undo or follow up.
-ACK_ID = _ADDS
+# (the property creates answer with name/type/value, the async group create with a jobId)
+ACK_ID = frozenset(n for n in _ADDS if n not in (
+    "logicmonitor_add_device_property", "logicmonitor_add_device_group_property", "logicmonitor_add_dashboard_group_asynchronously"))
 ACK_KEY = "id"
 
 SECRET_TOOLS = {
