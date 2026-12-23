@@ -19,3 +19,8 @@ ADDITIVE = _ADDS
 # LogicMonitor answers a create with the new record, whose id is what the caller needs to undo or follow up.
 ACK_ID = _ADDS
 ACK_KEY = "id"
+
+SECRET_TOOLS = {
+    "logicmonitor_add_api_token_by_admin_id": "[write: creates an API token; the answer holds its access key, shown only once]",
+    "logicmonitor_get_collector_download_token_by_id": "[sensitive data: returns the collector download token]",
+}

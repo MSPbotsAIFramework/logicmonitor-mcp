@@ -51,7 +51,7 @@ _STATUS_TO_CODE: dict[int, tuple[str, bool]] = {
 def _classify(status_code: int) -> tuple[str, bool]:
     if status_code in _STATUS_TO_CODE:
         return _STATUS_TO_CODE[status_code]
-    if status_code >= 500:
+    if status_code >= 500 or 300 <= status_code < 400:
         return "upstream_error", True
     return "invalid_argument", False
 

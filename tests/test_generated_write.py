@@ -508,3 +508,38 @@ async def test_more_secret_pair_names_and_fields_are_withheld(upstream):
 async def test_filter_bypass_forms_are_refused(upstream, flt):
     upstream(lambda r: httpx.Response(200, json={"items": [], "total": 0}))
     assert "invalid_argument" in await call("logicmonitor_get_device_list", {"filter": flt})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flt", ["name:x||customProperties.value~a", "name:x||password:a", "name:x&&password:a", "name:x;password:a",
+                                 "password:a||name:x", 'name:"a||b",password:a', "name:x||!systemProperties.value", "name:x && accessKey~y",
+                                 'name:"x||password:a', "name:x,id>1||(token:a)"])
+async def test_filter_guard_checks_every_part_of_the_filter(upstream, flt):
+    seen = []
+    upstream(lambda r: seen.append(r) or httpx.Response(200, json={"items": [], "total": 0}))
+    assert "invalid_argument" in await call("logicmonitor_get_device_list", {"filter": flt}) and not seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flt", ['name:"a||password:b"', "name:x||id>3", 'name~"web"&&id>:2;displayName:y', "name:x,id:1||id:2"])
+async def test_filter_guard_lets_ordinary_or_and_filters_through(upstream, flt):
+    upstream(lambda r: httpx.Response(200, json={"items": [], "total": 0}))
+    assert "error" not in json.loads(await call("logicmonitor_get_device_list", {"filter": flt}))
+
+
+@pytest.mark.asyncio
+async def test_filter_group_string_is_guarded(upstream):
+    seen = []
+    upstream(lambda r: seen.append(r) or httpx.Response(200, json={"items": [], "total": 0}))
+    assert "invalid_argument" in await call("logicmonitor_get_admin_list", {"filter_group_string": "name:x||password:a"}) and not seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name,args,doc", [
+    ("logicmonitor_get_collector_download_token_by_id", {"id": "3"}, {"data": {"token": "T" * 2500}}),
+    ("logicmonitor_add_api_token_by_admin_id", {"admin_id": "2", "body": {"note": "n"}}, {"id": 9, "accessId": "AID", "accessKey": "K" * 2500}),
+])
+async def test_secret_tools_return_long_values_whole(upstream, name, args, doc):
+    upstream(lambda r: httpx.Response(200, json=doc))
+    out = await call(name, args)
+    assert ("T" * 2500 in out) or ("K" * 2500 in out)

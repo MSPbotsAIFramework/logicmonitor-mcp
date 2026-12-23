@@ -3,12 +3,16 @@
 Every generated tool, whatever its class (read, restricted_read, write, high_risk), is shipped switched off: it carries
 _meta.requiresExplicitGrant=true and is listed and run only for requests that ask for it (explicit.py); for anyone else
 it does not exist. Without a check_grant callable none is registered at all.
-Tools in NEVER_SERVED (they would return a password, key or token in plain text) are never registered, whatever the class.
+Tools in SECRET_TOOLS return a password, key or token in plain text on purpose and say so first; only their own answer is left
+unstripped (see slim(), released() and the _RELEASED / _FULL context variables). Every other tool withholds those values.
+NEVER_SERVED (empty unless a vendor lists names) keeps tools out of the registry altogether.
 A change tool has no confirm parameter: it is sent once, never retried, redirects are not followed, and its outcome is
 reported as it is known: not carried out (429), refused with the vendor's reason (other 4xx), or unknown (anything else).
 Vendor specifics live behind hooks: guard, shape, EXTRA_PARAM and the optional names in generated_ops.py or
-generated_notes.py (see _hook). Responses are trimmed.
+generated_notes.py (see _hook), among them reject(op, args) (a local refusal before anything is sent) and body_desc(op).
+Responses are trimmed; a list that lost withheld rows also loses its links and page-position meta, so their number cannot be inferred.
 """
+import contextvars
 import inspect
 import json
 import re
@@ -43,8 +47,8 @@ EXTRA_PARAM = _hook("EXTRA_PARAM")
 # the way custom fields come back), and the tools no live account has called yet (True for all, or a set of names)
 DROP_FIELDS = frozenset(k.lower() for k in _hook("DROP_FIELDS", ()))
 DROP_PATTERN = re.compile(_hook("DROP_PATTERN") or r"(?!)", re.IGNORECASE)
-_PAIR_NAMES = ("name", "label", "fieldname", "field_name")
-_PAIR_VALUES = frozenset(("value", "display", "old_value", "new_value"))
+_PAIR_NAMES = ("name", "label", "fieldname", "field_name", "key", "title", "field")
+_PAIR_VALUES = frozenset(("value", "display", "old_value", "new_value", "default_value", "defaultvalue", "values"))
 UNTESTED = _hook("UNTESTED", False)
 # Classes whose tools carry the untested note even when UNTESTED is off (no live account has run a change or restricted read)
 NOT_LIVE = tuple(_hook("NOT_LIVE", ("restricted_read", "write", "high_risk")))
@@ -78,9 +82,18 @@ WRITE_KWARGS = dict(_hook("WRITE_KWARGS", {}))
 READ_POST_KWARGS = dict(_hook("READ_POST_KWARGS", {}))
 # optional: True when the client reports a real 204 as a non-empty answer, so an empty answer to a change confirms nothing
 EMPTY_WRITE_UNKNOWN = bool(_hook("EMPTY_WRITE_UNKNOWN", False))
+# optional: tools that return a password / secret in plain text on purpose (name -> what they return). Their first sentence says so,
+# and only their own answer is left untouched: nothing is withheld and long strings are not cut. Every other tool still strips it.
+SECRET_TOOLS = dict(_hook("SECRET_TOOLS", {}))
+SECRET_LEAD = "Returns a password / secret in plain text."
+# optional callable released(op) -> kinds (a subset of DROP_TYPES) that the tool manages itself and so may return (still without secret fields)
+_released = _hook("released")
 # optional callables: describe(op) replaces the summary of change tools; param_desc(op, p) replaces a parameter description there
 _describe = _hook("describe")
 _param_desc = _hook("param_desc")
+# optional callables: reject(op, args) -> message or None (a change refused locally, nothing sent); body_desc(op) -> text for the body parameter
+_reject = _hook("reject")
+_body_desc = _hook("body_desc")
 
 # Classes that are registered at all. Each registered tool still needs the explicit-grant header (explicit.py).
 SERVED = ("read", "restricted_read", "write", "high_risk")
@@ -114,10 +127,16 @@ def _norm(v: str) -> str:
     return re.sub(r"[\s_-]+", "", re.split(r"::|/", v.strip().rstrip("/"))[-1]).lower()
 
 
+_RELEASED: contextvars.ContextVar[frozenset] = contextvars.ContextVar("released_kinds", default=frozenset())
+_FULL: contextvars.ContextVar[bool] = contextvars.ContextVar("full_strings", default=False)
+_SECRET_TRAITS: contextvars.ContextVar[frozenset] = contextvars.ContextVar("secret_traits", default=frozenset())
+_PAGE_META = re.compile(r"page|offset|cursor|next|prev|first|last|total|count|size|limit", re.IGNORECASE)
+
+
 def _is_kind(v: Any) -> bool:
     """True when a value names a withheld kind: any case, singular or plural, spaces, hyphens or underscores."""
     n = _norm(v) if isinstance(v, str) else ""
-    return bool(n) and n.removesuffix("s") in DROP_TYPES
+    return bool(n) and n.removesuffix("s") in DROP_TYPES and n.removesuffix("s") not in _RELEASED.get()
 
 
 def _held(o: Any, refs: frozenset = frozenset(), strict: bool = True) -> bool:
@@ -161,14 +180,20 @@ def _refs(o: Any, out: set) -> set:
 
 # Custom asset fields come back as {name: value} without the field type, so a secret is recognised by its name.
 _SECRET_WORDS = frozenset(("pw", "pwd", "pass", "passwd", "passcode", "passphrase", "pin", "psk", "secret", "secrets", "token",
-                           "credential", "credentials", "cred", "creds", "otp", "totp", "mfa"))
+                           "credential", "credentials", "cred", "creds", "otp", "totp", "hotp", "mfa", "2fa", "bitlocker", "bearer", "authorization",
+                           "seed", "recovery"))
 _KEY_PREFIX = frozenset(("ssh", "access", "wifi", "wpa", "wep", "wlan", "api", "private", "secret", "auth", "vpn", "license", "licence",
                          "master", "shared", "signing", "recovery", "encryption", "security", "session", "activation", "product", "bitlocker"))
 _NOT_SECRET_KEY = frozenset(("primary", "foreign", "sort", "hot", "short", "shortcut", "partition", "composite", "natural"))
 _COMPACT = re.compile(r"(pw|pwd|passwd|psk)$|^(admin|user|device|sim|card|door|alarm|root)pin$|^(" + "|".join(sorted(_KEY_PREFIX)) + r")key$|snmpcommunity|passkey$|communitystring")
 
 
-def _secret_name(key: str) -> bool:
+_LOGIN_SECRET = frozenset(("code", "codes", "key", "keys", "token", "secret", "credential", "credentials", "cred", "creds", "info",
+                           "details", "hash", "link", "url"))
+
+
+def _secret_name(key: str, loose: bool = False) -> bool:
+    """True when a field name looks like a secret. loose=True (outside custom-field traits) skips the bare-word rules."""
     spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", key)
     words = [w for w in re.split(r"[^a-z0-9]+", spaced.lower()) if w]
     if any(w in _SECRET_WORDS and not (w == "pin" and words[-1] in ("location", "count", "locations")) for w in words):
@@ -177,7 +202,13 @@ def _secret_name(key: str) -> bool:
         return True
     if any(a in _KEY_PREFIX and b in ("key", "keys") for a, b in zip(words, words[1:])):
         return True
-    if words and words[-1] in ("key", "keys") and (len(words) == 1 or not set(words[:-1]) & _NOT_SECRET_KEY):
+    if words and words[-1] in ("key", "keys") and not loose and (len(words) == 1 or not set(words[:-1]) & _NOT_SECRET_KEY):
+        return True
+    if "login" in words and set(words) & _LOGIN_SECRET:
+        return True
+    if "two" in words and "factor" in words and set(words) & {"seed", "secret", "key", "code", "codes", "token"}:
+        return True
+    if "access" in words and "key" in words:
         return True
     if words and words[-1] in ("file", "pair") and "key" in words[:-1] or words[:1] in (["keyfile"], ["keypair"]):
         return True
@@ -233,19 +264,22 @@ def slim(o: Any, depth: int = 0, refs: frozenset = frozenset(), traits: bool = F
         if strict:
             o = _strip_columnar(o)
         lost = strict and "data" in o and (_held(o["data"], refs) or (isinstance(o["data"], list) and any(_held(x, refs) for x in o["data"])))
-        hide = strict and (any(str(k).lower() in _PAIR_NAMES and isinstance(v, str)
-                               and (DROP_PATTERN.search(re.sub(r"[\s-]+", "_", v.strip())) or (traits and _secret_name(v)))
+        hide = strict and (any(str(k).lower().replace("-", "_") in _PAIR_NAMES and isinstance(v, str)
+                               and (DROP_PATTERN.search(re.sub(r"[\s-]+", "_", v.strip())) or _secret_name(v, not traits))
                                for k, v in o.items())
                            or any(str(k).lower().replace("-", "_") in _KIND_KEYS and _is_kind_password(v) for k, v in o.items()))
         masked = strict and bool(MASKED) and o.get(MASKED[0]) is True  # a masked variable keeps its value hidden
         for k, v in o.items():
             key = str(k).lower()
-            if strict and (key in DROP_FIELDS or DROP_PATTERN.search(key) or (hide and key in _PAIR_VALUES) or (traits and _secret_name(str(k)))):
+            if strict and (key in DROP_FIELDS or DROP_PATTERN.search(key) or (hide and key.replace("-", "_") in _PAIR_VALUES)
+                           or _secret_name(str(k), not traits) or (traits and _trait_key(k) in _SECRET_TRAITS.get())):
                 continue
             if masked and key == MASKED[1]:
                 continue
+            if lost and key == "links":
+                continue  # first / last / next links would give the number of rows that were withheld away
             if lost and key == "meta" and isinstance(v, dict):
-                v = {m: n for m, n in v.items() if not _COUNT.search(str(m))}  # a count would still tell what was there
+                v = {m: n for m, n in v.items() if not _COUNT.search(str(m)) and not _PAGE_META.search(str(m))}  # counts and page positions would tell what was there
             v = slim(v, depth + 1, refs, traits or key == "traits", strict, hint)
             if v is None or v == "" or v == [] or v == {}:
                 continue
@@ -257,9 +291,29 @@ def slim(o: Any, depth: int = 0, refs: frozenset = frozenset(), traits: bool = F
         if len(o) > MAX_ITEMS:
             items.append({"_truncated": f"{len(o) - MAX_ITEMS} more items omitted; {hint or _more_hint()}"})
         return items
-    if isinstance(o, str) and len(o) > MAX_STR:
+    if isinstance(o, str) and len(o) > MAX_STR and not _FULL.get():
         return o[:MAX_STR] + "…"
     return o
+
+
+def _trait_key(k: Any) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(k).lower())
+
+
+def _password_fields(o: Any, out: set) -> set:
+    """Names of the custom field definitions of kind Password found anywhere in an answer (as the traits spell them)."""
+    if isinstance(o, dict):
+        a = o.get("attributes") if isinstance(o.get("attributes"), dict) else o
+        if any(str(k).lower().replace("-", "_") in _KIND_KEYS and _is_kind_password(v) for k, v in a.items()):
+            for k, v in a.items():
+                if str(k).lower().replace("-", "_") in ("name", "name_key", "key", "label", "field_name") and isinstance(v, str):
+                    out.add(_trait_key(v))
+        for v in o.values():
+            _password_fields(v, out)
+    elif isinstance(o, list):
+        for v in o:
+            _password_fields(v, out)
+    return out
 
 
 def _is_kind_password(v: Any) -> bool:
@@ -292,7 +346,11 @@ def _no_file_bodies(o: Any) -> Any:
 def render(data: Any, params: frozenset = frozenset(), strict: bool = True) -> str:
     hint = _more_hint(params)
     refs = frozenset(_refs(data, set())) if strict else frozenset()
-    text = json.dumps(slim(data, refs=refs, strict=strict, hint=hint), ensure_ascii=False, separators=(",", ":"))
+    token = _SECRET_TRAITS.set(frozenset(_password_fields(data, set())) if strict else frozenset())
+    try:
+        text = json.dumps(slim(data, refs=refs, strict=strict, hint=hint), ensure_ascii=False, separators=(",", ":"))
+    finally:
+        _SECRET_TRAITS.reset(token)
     if len(text) > MAX_CHARS:
         text = json.dumps({"truncated": True, "partial": text[:MAX_CHARS], "note": f"Cut at the size limit; {hint}."}, ensure_ascii=False)
     return text
@@ -340,8 +398,10 @@ def _once(envelope: str, status: int | None) -> str:
 
 def _summary(op) -> str:
     if op["cls"] in CHANGING and callable(_describe):
-        return _describe(op) or op["summary"] or op["name"]
-    return op["summary"] or op["name"]
+        text = _describe(op) or op["summary"] or op["name"]
+    else:
+        text = op["summary"] or op["name"]
+    return f"{SECRET_LEAD} {text}" if op["name"] in SECRET_TOOLS else text
 
 
 def _build_fn(op, client_factory, check_grant, guard=None, shape=None):
@@ -365,7 +425,7 @@ def _build_fn(op, client_factory, check_grant, guard=None, shape=None):
     b = op["body"]
     if b:
         bt = {"json": dict[str, Any] | list[Any], "form": dict[str, Any], "multipart": dict[str, Any], "text": str}[b["kind"]]
-        ann = Annotated[bt, Field(description=b["desc"] or "Request body")]
+        ann = Annotated[bt, Field(description=(_body_desc(op) if callable(_body_desc) else None) or b["desc"] or "Request body")]
         if b["req"]:
             sig.append(inspect.Parameter("body", inspect.Parameter.KEYWORD_ONLY, annotation=ann))
         else:
@@ -384,6 +444,10 @@ def _build_fn(op, client_factory, check_grant, guard=None, shape=None):
             denial = await guard(op, dict(kw), client)
             if denial is not None:
                 return denial
+        if is_write and callable(_reject):  # a change that would select nothing specific is refused before anything is sent
+            refusal = _reject(op, dict(kw))
+            if refusal:
+                return error_envelope("invalid_argument", refusal)
         path, query, hdrs = op["path"], {}, {}
         for p in op["params"]:
             v = kw.get(p["py"])
@@ -485,10 +549,24 @@ def _build_fn(op, client_factory, check_grant, guard=None, shape=None):
                     return error_envelope("upstream_error", UNKNOWN, False)
                 return json.dumps({"ok": True})
             return json.dumps({"empty": True, "note": "The vendor answered without any content."})
-        if op["cls"] == "restricted_read" and FILE_BODY_KEYS:
+        if FILE_BODY_KEYS:  # also for the secret tools: they return download links, never the file itself
             data = _no_file_bodies(data)
         text = shape(op, kw, data) if shape is not None else None  # vendor-specific paging
-        return render(data, frozenset(p["py"] for p in op["params"]), strict=not (DROP_STRICT_ONLY and op["cls"] == "read")) if text is None else text
+        if text is not None:
+            return text
+        params = frozenset(p["py"] for p in op["params"])
+        if op["name"] in SECRET_TOOLS:  # this tool's own answer: the secret is the point, so nothing is withheld or cut
+            tokens = (_RELEASED.set(frozenset(DROP_TYPES)), _FULL.set(True))
+            try:
+                return render(data, params, strict=False)
+            finally:
+                _FULL.reset(tokens[1])
+                _RELEASED.reset(tokens[0])
+        token = _RELEASED.set(frozenset(_released(op)) if callable(_released) else frozenset())
+        try:
+            return render(data, params, strict=not (DROP_STRICT_ONLY and op["cls"] == "read"))
+        finally:
+            _RELEASED.reset(token)
 
     fn.__signature__ = inspect.Signature(sig, return_annotation=str)
     fn.__annotations__ = {q.name: q.annotation for q in sig} | {"return": str}  # fastmcp>=2 reads annotations, not __signature__
@@ -526,6 +604,9 @@ def register(mcp, client_factory, *, check_grant=None, existing=(), guard=None, 
         note = {"read": "", "restricted_read": " [sensitive data: may return personal, account or security-related details; secrets are withheld]",
                 "write": " [write: changes data]",
                 "high_risk": " [high risk: may delete or irreversibly change data]"}[op["cls"]]
+        if op["name"] in SECRET_TOOLS:
+            note = " " + SECRET_TOOLS[op["name"]]  # replaces the generic sensitive-data note, which would contradict the lead
+
         if EFFECTS.get(op["name"]):
             note += " " + EFFECTS[op["name"]]
         if UNTESTED is True or op["cls"] in NOT_LIVE or (UNTESTED and op["name"] in UNTESTED):

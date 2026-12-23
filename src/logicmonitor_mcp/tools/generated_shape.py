@@ -7,8 +7,10 @@ from . import generated as G
 
 # Query parameters that name fields: a filter, a field list, a sort order. They may not name a withheld field, or the answer
 # (a count, an order, a match) would tell what the withheld value is.
-_FIELD_PARAMS = frozenset(("filter", "fields", "sort", "netflowFilter", "customColumns"))
-_OPERATOR = re.compile(r"""^\s*[+-]?\s*([A-Za-z0-9_.\[\]]+)\s*(?:!?[:~]|[<>]=?|:|$)""")
+_FIELD_PARAMS = frozenset(("filter", "fields", "sort", "netflowFilter", "filterGroupString", "customColumns"))
+_QUOTED = re.compile(r"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'")
+_TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_.\[\]]*")
+_COMPARED = re.compile(r"([A-Za-z_][A-Za-z0-9_.\[\]]*)\s*(?:!?[:~]|[<>]=?:?)")
 
 
 def _withheld(name: str) -> bool:
@@ -23,10 +25,18 @@ def _names(param: str, text: str):
     if param in ("fields", "customColumns", "sort"):
         yield from (part for part in re.split(r"[,\s]+", text) if part.strip("+-"))
         return
-    for part in text.split(","):  # filter expression: field<operator>value, comma separated
-        m = _OPERATOR.match(re.sub(r"\s*([.\[\]])\s*", r"\1", part).lstrip(" !"))
+    # Filter expression: field<operator>value joined by , || && ; and so on. Quoted values are dropped, then every name that is
+    # compared anywhere is checked. A stray quote makes the text unreadable, so then every word counts as a name.
+    bare = _QUOTED.sub("0", re.sub(r"\s*([.\[\]])\s*", r"\1", text))
+    if '"' in bare or "'" in bare:
+        yield from _TOKEN.findall(bare)
+        return
+    for m in _COMPARED.finditer(bare):
+        yield m.group(1)
+    for piece in re.split(r"[,;|&()]+", bare):  # a piece that starts with a bare name ("!name") counts too
+        m = _TOKEN.match(piece.lstrip(" !"))
         if m:
-            yield m.group(1)
+            yield m.group(0)
 
 
 async def guard(op: dict, kw: dict, client) -> str | None:
@@ -51,22 +61,7 @@ def _items(data: Any):
     return data, None
 
 
-# The only tools that return a secret: it is shown once, here, and nowhere else.
-_PLAIN = {"logicmonitor_add_api_token_by_admin_id": ("accessKey", "accessId", "id", "adminName", "adminId", "note", "status", "createdOn"),
-          "logicmonitor_get_collector_download_token_by_id": None}
-
-
-def _plain(op: dict, data: Any) -> str | None:
-    keep = _PLAIN[op["name"]]
-    box = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else data
-    if keep is not None and isinstance(box, dict):
-        box = {k: box[k] for k in keep if k in box}
-    return json.dumps(box, ensure_ascii=False, separators=(",", ":"))
-
-
 def shape(op: dict, kw: dict, data: Any) -> str | None:
-    if op["name"] in _PLAIN and isinstance(data, (dict, str)):
-        return _plain(op, data)
     if op["method"] != "GET" or not isinstance(data, dict):
         return None
     box, items = _items(data)
