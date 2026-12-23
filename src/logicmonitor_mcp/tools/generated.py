@@ -3,10 +3,11 @@
 Every generated tool (reads included) is shipped switched off: it carries
 _meta.requiresExplicitGrant=true and is listed and run only for requests that ask for it
 (explicit.py). Without a check_grant callable none is registered at all.
-Write and high_risk tools additionally need confirm=true. Responses are trimmed.
+Write tools say in their description what they change. Responses are trimmed.
 """
 import inspect
 import json
+import re
 from typing import Annotated, Any, Literal
 from urllib.parse import quote, unquote
 
@@ -15,16 +16,31 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from . import explicit
-from .generated_ops import OPS
 from . import generated_ops as _gops
+from .generated_ops import OPS
 
 # optional vendor-wide extra parameter on every tool, e.g. {"name": "organization_id", "kwarg": "organization_id", "desc": "..."};
 # passed to client.request(<kwarg>=value) when set.
 EXTRA_PARAM = getattr(_gops, "EXTRA_PARAM", None)
+# optional: response keys never returned (exact names, and a pattern that also covers the value of a {name, value} pair,
+# the way custom fields come back), and the tools no live account has called yet (True for all, or a set of names)
+DROP_FIELDS = frozenset(k.lower() for k in getattr(_gops, "DROP_FIELDS", ()))
+DROP_PATTERN = re.compile(getattr(_gops, "DROP_PATTERN", None) or r"(?!)", re.IGNORECASE)
+_PAIR_NAMES = ("name", "label", "fieldname", "field_name")
+_PAIR_VALUES = frozenset(("value", "display", "old_value", "new_value"))
+UNTESTED = getattr(_gops, "UNTESTED", False)
+# optional: what a changing tool does and whether it can be undone, shown in its description
+EFFECTS = getattr(_gops, "EFFECTS", {})
+# optional: kinds of JSON:API records never returned (singular, lower case), however the call brought them along
+DROP_TYPES = frozenset(getattr(_gops, "DROP_TYPES", ()))
 
 # Classes that are registered at all. The header that opens gated tools can be set by any caller (explicit.py), so it is
 # no protection for tools that change data or return secrets: those stay out until something stronger decides (T-725).
 SERVED = ("read",)
+
+UNKNOWN = ("Result unknown: the change may already have been carried out. "
+           "Check in the vendor system first; do not run it again before that.")
+NOT_RUN = "Not carried out: the vendor is rate limiting. Wait a moment, then send it again."
 
 MAX_CHARS = 24000
 MAX_ITEMS = 50
@@ -39,18 +55,71 @@ def error_envelope(code: str, message: str, retryable: bool = False, status: int
     return json.dumps({"error": err}, ensure_ascii=False)
 
 
-def slim(o: Any, depth: int = 0) -> Any:
-    """Drop empty values, cap long strings and lists so responses stay small."""
+def _held(o: Any, strict: bool) -> bool:
+    """A record of a withheld kind, or a link that names one."""
+    if not strict or not DROP_TYPES or not isinstance(o, dict):
+        return False
+    attrs = o.get("attributes")
+    kinds = [o.get("type"), *(x.get(k) for x in (o, attrs) if isinstance(x, dict) for k in ("resource-type", "resource_type"))]
+    return any(isinstance(k, str) and k.lower().removesuffix("s") in DROP_TYPES for k in kinds)
+
+
+# Custom fields come back as {name: value} without a type, so a secret is recognised by its name.
+_SECRET_WORDS = frozenset(("pw", "pwd", "pass", "passwd", "passcode", "passphrase", "pin", "psk", "secret", "secrets", "token",
+                           "credential", "credentials", "cred", "creds", "otp", "totp", "mfa"))
+_KEY_PREFIX = frozenset(("ssh", "access", "wifi", "wpa", "wep", "wlan", "api", "private", "secret", "auth", "vpn", "license", "licence",
+                         "master", "shared", "signing", "recovery", "encryption", "security", "session", "activation", "product", "bitlocker"))
+_NOT_SECRET_KEY = frozenset(("primary", "foreign", "sort", "hot", "short", "shortcut", "partition", "composite", "natural"))
+_COMPACT = re.compile(r"(pw|pwd|passwd|psk)$|^(admin|user|device|sim|card|door|alarm|root)pin$|^(" + "|".join(sorted(_KEY_PREFIX)) + r")key$|snmpcommunity|passkey$|communitystring")
+
+
+def _secret_name(key: str) -> bool:
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", key)
+    words = [w for w in re.split(r"[^a-z0-9]+", spaced.lower()) if w]
+    if any(w in _SECRET_WORDS and not (w == "pin" and words[-1] in ("location", "count", "locations")) for w in words):
+        return True
+    if "community" in words and ("snmp" in words or len(words) == 1):
+        return True
+    if any(a in _KEY_PREFIX and b in ("key", "keys") for a, b in zip(words, words[1:])):
+        return True
+    if words and words[-1] in ("key", "keys") and (len(words) == 1 or not set(words[:-1]) & _NOT_SECRET_KEY):
+        return True
+    if words and words[-1] in ("file", "pair") and "key" in words[:-1] or words[:1] in (["keyfile"], ["keypair"]):
+        return True
+    if "combination" in words or "bearer" in words or ("snmp" in words and any(w.startswith(("v3", "auth", "priv")) or w in ("auth", "priv") for w in words)):
+        return True
+    if words and words[-1] in ("code", "codes") and set(words[:-1]) & {"security", "door", "alarm", "lockbox", "safe", "gate", "entry", "access", "unlock"}:
+        return True
+    if words and words[-1] in ("code", "codes") and words[0] in ("recovery", "backup", "2fa", "pairing", "unlock", "puk"):
+        return True
+    if "puk" in words or "community" in words and words[-1] in ("string", "name"):
+        return True
+    return len(words) == 1 and bool(_COMPACT.search(words[0]))
+
+
+def slim(o: Any, depth: int = 0, strict: bool = False) -> Any:
+    """Drop empty values, cap long strings and lists so responses stay small.
+
+    strict (restricted and changing tools only) also drops DROP_FIELDS, DROP_PATTERN and DROP_TYPES.
+    """
+    if _held(o, strict):
+        return None
     if isinstance(o, dict):
         out = {}
+        hide = strict and any(str(k).lower() in _PAIR_NAMES and isinstance(v, str) and (DROP_PATTERN.search(re.sub(r"[\s-]+", "_", v.strip())) or _secret_name(v))
+                   for k, v in o.items())
         for k, v in o.items():
-            v = slim(v, depth + 1)
+            key = str(k).lower()
+            if strict and (key in DROP_FIELDS or DROP_PATTERN.search(key)) or (hide and key in _PAIR_VALUES):
+                continue
+            v = slim(v, depth + 1, strict)
             if v is None or v == "" or v == [] or v == {}:
                 continue
             out[k] = v
         return out
     if isinstance(o, list):
-        items = [slim(v, depth + 1) for v in o[:MAX_ITEMS]]
+        o = [v for v in o if not _held(v, strict)]
+        items = [slim(v, depth + 1, strict) for v in o[:MAX_ITEMS]]
         if len(o) > MAX_ITEMS:
             items.append({"_truncated": f"{len(o) - MAX_ITEMS} more items omitted"})
         return items
@@ -73,8 +142,8 @@ def _deep(prefix: str, v: Any, out: dict) -> None:
         out[prefix] = v
 
 
-def render(data: Any) -> str:
-    text = json.dumps(slim(data), ensure_ascii=False, separators=(",", ":"))
+def render(data: Any, strict: bool = False) -> str:
+    text = json.dumps(slim(data, 0, strict), ensure_ascii=False, separators=(",", ":"))
     if len(text) > MAX_CHARS:
         text = json.dumps({"truncated": True, "partial": text[:MAX_CHARS]}, ensure_ascii=False)
     return text
@@ -105,10 +174,11 @@ def _ptype(p):
     return _PY.get(t, str)
 
 
-def _build_fn(op, client_factory, check_grant, guard=None):
+def _build_fn(op, client_factory, check_grant, guard=None, shape=None):
     gated = True  # every generated tool is off by default (lead supplement 2026-12-22 11:45), reads included
-    confirm_needed = op["cls"] in ("write", "high_risk")
-    is_write = confirm_needed or op["method"] != "GET"  # writes (incl. GET-typed writes) are never marked retryable
+    changes = op["cls"] in ("write", "high_risk")
+    # writes (incl. GET-typed writes) are never marked retryable; a read may use POST (a query with a JSON body)
+    is_write = changes or (op["method"] != "GET" and op["cls"] not in ("read", "restricted_read"))
     sig = []
     for p in op["params"]:
         desc = p["desc"] or p["wire"]
@@ -131,17 +201,11 @@ def _build_fn(op, client_factory, check_grant, guard=None):
             sig.append(inspect.Parameter("body", inspect.Parameter.KEYWORD_ONLY, annotation=ann))
         else:
             sig.append(inspect.Parameter("body", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=ann | None))
-    if confirm_needed:
-        sig.append(inspect.Parameter(
-            "confirm", inspect.Parameter.KEYWORD_ONLY, default=False,
-            annotation=Annotated[bool, Field(description="Must be true to execute this change")]))
     sig.sort(key=lambda x: x.default is not inspect.Parameter.empty)
 
     async def fn(**kw):
         if gated and (check_grant is None or check_grant(op["name"]) is not True):
             return error_envelope("unauthorized", "Explicit grant required")
-        if confirm_needed and kw.pop("confirm", False) is not True:
-            return error_envelope("invalid_argument", "Explicit confirmation required (confirm=true)")
         client = client_factory()
         if client is None:
             return error_envelope("not_configured", "No credentials configured for this vendor.")
@@ -188,7 +252,11 @@ def _build_fn(op, client_factory, check_grant, guard=None):
             kwargs[EXTRA_PARAM["kwarg"]] = kw[EXTRA_PARAM["name"]]
         if op.get("scopes"):
             kwargs["scopes"] = op["scopes"]
-        if confirm_needed and op["method"] == "GET":  # GET-typed operation that changes state: client must not retry it
+        if changes:
+            kwargs["strict_write"] = True
+        if not changes and op["method"] != "GET":  # a read sent as POST (a query with a body): say so, it is not a change
+            kwargs["read_only"] = True
+        if changes and op["method"] == "GET":  # GET-typed operation that changes state: client must not retry it
             kwargs["side_effect"] = True
         if guard is not None and op.get("g"):
             kwargs["op"] = op
@@ -207,22 +275,34 @@ def _build_fn(op, client_factory, check_grant, guard=None):
         try:
             data = await client.request(op["method"], path, **kwargs)
         except httpx.HTTPError:
-            return error_envelope("upstream_error", "Network error calling the vendor API.", not is_write)
+            if is_write:
+                return error_envelope("upstream_error", UNKNOWN, False)
+            return error_envelope("upstream_error", "Network error calling the vendor API.", True)
         except Exception as exc:  # vendor client errors carry status_code
-            st = getattr(exc, "status_code", None)
-            if st is None:  # network error / timeout / any client failure without an HTTP status: envelope, never a bare ToolError
-                return error_envelope("upstream_error", "Network error calling the vendor API." + (" Could not confirm the change. Verify before retrying." if is_write else ""), not is_write)
-            code = {400: "invalid_argument", 401: "unauthorized", 403: "unauthorized", 404: "not_found",
-                    409: "conflict", 422: "invalid_argument", 429: "rate_limited"}.get(st, "upstream_error")
             if getattr(exc, "_code", None) and callable(getattr(exc, "to_envelope", None)):
                 return exc.to_envelope()  # vendor error with an explicit, actionable code (e.g. delegation not configured)
+            st = getattr(exc, "status_code", None)
+            if st is None:  # network error / timeout / any client failure without an HTTP status: envelope, never a bare ToolError
+                return error_envelope("upstream_error", UNKNOWN if is_write else "Network error calling the vendor API.", not is_write)
+            code = {400: "invalid_argument", 401: "unauthorized", 403: "unauthorized", 404: "not_found",
+                    409: "conflict", 422: "invalid_argument", 429: "rate_limited"}.get(st, "upstream_error")
             msg = str(exc)
-            if is_write:
-                msg = "Could not confirm the change. Verify before retrying."
-            return error_envelope(code, msg, (not is_write) and (st in (0, 429) or st >= 500), st)
+            refused = getattr(exc, "refused", None)  # the vendor said no, so nothing was changed; the client may know better than the status
+            refused = refused if isinstance(refused, bool) else 400 <= st < 500 and st != 408
+            if is_write and not refused:
+                msg = msg if "may already have been carried out" in msg else UNKNOWN
+            if is_write and st == 429:
+                msg = NOT_RUN
+            again = getattr(exc, "retryable", None)  # the client knows a refusal sent as a 500 from an outage
+            again = again if isinstance(again, bool) else st in (0, 429) or st >= 500
+            return error_envelope(code, msg, st == 429 or (again and not is_write), st)  # 429: not carried out, so it can be sent again
         if data is None:
+            if changes:  # the client reports a 204 as a non-empty answer, so an empty one is not a confirmation
+                return error_envelope("upstream_error", UNKNOWN, False)
             return json.dumps({"ok": True})
-        return render(data)
+        strict = op["cls"] != "read"
+        text = shape(op, kw, data) if shape is not None else None  # vendor-specific paging
+        return render(data, strict) if text is None else text
 
     fn.__signature__ = inspect.Signature(sig, return_annotation=str)
     fn.__annotations__ = {q.name: q.annotation for q in sig} | {"return": str}  # fastmcp>=2 reads annotations, not __signature__
@@ -240,7 +320,7 @@ def _add_tool(mcp, fn, **kw):
         mcp.add_tool(Tool.from_function(fn, **kw))
 
 
-def register(mcp, client_factory, *, check_grant=None, existing=(), guard=None, served=SERVED):
+def register(mcp, client_factory, *, check_grant=None, existing=(), guard=None, shape=None, served=SERVED):
     for op in OPS:
         if op["name"] in existing:
             continue
@@ -252,11 +332,15 @@ def register(mcp, client_factory, *, check_grant=None, existing=(), guard=None, 
             continue  # guarded ops are never exposed without their guardrail hook (fail closed)
         gated = True
         meta = {"category": "generated", "tags": ["generated", op["cls"]], "requiresExplicitGrant": gated}
-        note = {"read": "", "restricted_read": " [sensitive data]", "write": " [write: needs confirm=true]",
-                "high_risk": " [high risk: needs confirm=true]"}[op["cls"]]
+        note = {"read": "", "restricted_read": " [sensitive data]", "write": " [write: changes data in the vendor account]",
+                "high_risk": " [high risk: changes data in the vendor account]"}[op["cls"]]
+        if EFFECTS.get(op["name"]):
+            note += " " + EFFECTS[op["name"]]
+        if UNTESTED is True or (UNTESTED and op["name"] in UNTESTED):
+            note += " [not yet tested with a live account]"
         _add_tool(
             mcp,
-            _build_fn(op, client_factory, check_grant, guard),
+            _build_fn(op, client_factory, check_grant, guard, shape),
             name=op["name"],
             description=(op["summary"] or op["name"]) + f" ({op['method']} {op['path']})" + note,
             annotations=_ann(op),
