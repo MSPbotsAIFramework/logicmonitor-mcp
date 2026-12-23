@@ -1,4 +1,4 @@
-"""Prepared write, delete, import and restricted-read generated tools (not served: SERVED stays reads only).
+"""Write, delete, import, restricted-read and secret-returning generated tools (all served, all behind the explicit grant).
 
 Every case uses a fake upstream (httpx.MockTransport); no network, no credentials.
 """
@@ -77,8 +77,8 @@ def _no_sleep(monkeypatch):
     monkeypatch.setattr(api.asyncio, "sleep", fast)
 
 
-def test_served_is_still_reads_only_and_counts():
-    assert G.SERVED == ("read",)
+def test_all_four_classes_are_served_and_counts():
+    assert G.SERVED == ALL and not G.NEVER_SERVED
     assert len(OPS) == 403 and len(READS) + len(RESTRICTED) + len(WRITES) == 403
     assert len([o for o in OPS if o["method"] == "DELETE"]) == 43
     assert all(o["cls"] == "high_risk" for o in OPS if o["method"] == "DELETE")
@@ -110,14 +110,14 @@ def test_read_tools_are_gated_and_untested(op):
     tool = APP._tool_manager.get_tool(op["name"])
     assert tool.meta["requiresExplicitGrant"] is True and tool.annotations.readOnlyHint is True
     assert "[not yet tested with a live account]" in tool.description
-    assert ("[sensitive data]" in tool.description) is (op["cls"] == "restricted_read")
+    assert ("[sensitive data" in tool.description) is (op["cls"] == "restricted_read")
 
 
-def test_nothing_but_reads_registered_by_default():
+def test_every_operation_is_registered_by_default():
     mcp = FastMCP("t")
     G.register(mcp, lambda: None, check_grant=lambda n: True)
     names = {t.name for t in mcp._tool_manager.list_tools()}
-    assert names == {o["name"] for o in READS}
+    assert names == {o["name"] for o in OPS}
 
 
 @pytest.mark.asyncio
@@ -209,7 +209,7 @@ async def test_other_4xx_gives_the_vendor_reason(upstream, status, code):
     upstream(handler)
     op = BYOID["deleteDeviceById"]
     err = _err(await call(op["name"], _args(op)))
-    assert len(seen) == 1 and err["code"] == code and err["http_status"] == status
+    assert len(seen) == 1 and err["code"] == ("invalid_argument" if code == "conflict" else code) and err["http_status"] == status
     assert "device 7 does not exist" in err["message"] and UNKNOWN not in err["message"] and err["retryable"] is False
 
 
@@ -309,6 +309,7 @@ SECRET = "TOPSECRET-value"
 def _doc():
     d = {k: SECRET for k in DROP_FIELDS}
     d["safe"] = "visible"
+    d["id"] = 3
     d["nested"] = [{"customProperties": [{"name": "ssh.pass", "value": SECRET}], "id": 3, "systemProperties": [
         {"name": "system.hostname", "value": "host1"}, {"name": "snmp.community", "value": SECRET},
         {"name": "wmi.pass", "value": SECRET}, {"name": "backup_pwd", "value": SECRET}]}]
@@ -317,13 +318,13 @@ def _doc():
 
 @pytest.mark.parametrize("cls", ["restricted_read", "write", "high_risk"])
 def test_withheld_fields_are_dropped_in_restricted_and_changing_answers(cls):
-    out = G.render(_doc(), cls != "read")
+    out = G.render(_doc(), frozenset(), True)
     assert SECRET not in out
     assert "visible" in out and "system.hostname" in out and "host1" in out
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("op", RESTRICTED + WRITES, ids=lambda o: o["name"])
+@pytest.mark.parametrize("op", [o for o in RESTRICTED + WRITES if o["name"] not in ("logicmonitor_get_collector_download_token_by_id", "logicmonitor_add_api_token_by_admin_id")], ids=lambda o: o["name"])
 async def test_tool_answers_never_carry_withheld_values(upstream, op):
     upstream(lambda r: httpx.Response(200, json=_doc()))
     out = await call(op["name"], _args(op))
@@ -334,7 +335,7 @@ def test_properties_with_secret_names_keep_their_value_out():
     doc = [{"name": n, "value": SECRET, "type": "custom"} for n in
            ("ssh.pass", "snmp.community", "snmp.authToken", "aws.secretkey", "api.key", "device.password")]
     doc.append({"name": "location", "value": "Berlin", "type": "custom"})
-    out = G.render(doc, True)
+    out = G.render(doc, frozenset(), True)
     assert SECRET not in out and "Berlin" in out
 
 
@@ -422,11 +423,88 @@ async def test_cut_page_says_how_to_continue(upstream):
     assert out.get("truncated") is True and "size=25" in out["paging"]
 
 
-def test_server_registers_no_write_or_restricted_tool():
+def test_server_registers_every_generated_tool():
     from logicmonitor_mcp.config import Settings
     from logicmonitor_mcp.server import create_mcp_server
 
     mcp = create_mcp_server(Settings(), check_grant=lambda n: True)
     names = {t.name for t in mcp._tool_manager.list_tools()}
-    assert not names & {o["name"] for o in WRITES + RESTRICTED}
-    assert {o["name"] for o in READS} <= names
+    assert {o["name"] for o in OPS} <= names
+
+
+SECRET_TOOLS = ("logicmonitor_add_api_token_by_admin_id", "logicmonitor_get_collector_download_token_by_id")
+
+
+@pytest.mark.parametrize("name", SECRET_TOOLS)
+def test_secret_tools_say_so_first(name):
+    assert APP._tool_manager.get_tool(name).description.startswith("Returns a password / secret in plain text")
+    assert not [t.name for t in APP._tool_manager.list_tools()
+                if t.name not in SECRET_TOOLS and t.description.startswith("Returns a password / secret")]
+
+
+@pytest.mark.asyncio
+async def test_new_api_token_shows_its_key_once_and_only_there(upstream):
+    token = {"id": 9, "accessId": "AID", "accessKey": "SECRETKEY123", "adminId": 2, "note": "n", "roles": ["x"]}
+    upstream(lambda r: httpx.Response(200, json=token))
+    out = await call("logicmonitor_add_api_token_by_admin_id", {"admin_id": "2", "body": {"note": "n"}})
+    assert "SECRETKEY123" in out and "AID" in out
+    for name in ("logicmonitor_update_api_token_by_admin_id", "logicmonitor_patch_api_token_by_admin_id"):
+        upstream(lambda r: httpx.Response(200, json=token))
+        other = await call(name, {"admin_id": "2", "apitoken_id": "9", "body": {"note": "n"}})
+        assert "SECRETKEY123" not in other
+    upstream(lambda r: httpx.Response(200, json={"total": 1, "items": [token]}))
+    assert "SECRETKEY123" not in await call("logicmonitor_get_api_token_list", {})
+
+
+@pytest.mark.asyncio
+async def test_download_token_is_returned_by_its_tool_only(upstream):
+    upstream(lambda r: httpx.Response(200, json={"data": {"token": "DLTOKEN42"}}))
+    assert "DLTOKEN42" in await call("logicmonitor_get_collector_download_token_by_id", {"id": "3"})
+    upstream(lambda r: httpx.Response(200, json={"id": 3, "token": "DLTOKEN42", "name": "c"}))
+    assert "DLTOKEN42" not in await call("logicmonitor_get_collector_by_id", {"id": "3"})
+
+
+@pytest.mark.asyncio
+async def test_secret_is_not_in_the_error_text(upstream):
+    upstream(lambda r: httpx.Response(500, text="server busy"))
+    out = await call("logicmonitor_add_api_token_by_admin_id", {"admin_id": "2", "body": {"note": "n"}})
+    assert "SECRETKEY123" not in out and UNKNOWN in out and json.loads(out)["error"]["retryable"] is False
+
+
+@pytest.mark.asyncio
+async def test_more_secret_shapes_stay_out_of_device_answers(upstream):
+    doc = {"id": 1, "displayName": "h", "systemProperties": [{"name": "snmp.privToken", "value": "PRIVSECRET"}, {"name": "ssh.key", "value": "PRIVSECRET"},
+                                                           {"name": "gcp.serviceaccountkey", "value": "PRIVSECRET"}, {"name": "system.hostname", "value": "host1"}],
+           "cmdline": "run --password PRIVSECRET", "HTTPBody": "user=a&password=PRIVSECRET"}
+    upstream(lambda r: httpx.Response(200, json=doc))
+    out = await call("logicmonitor_get_device_by_id", {"id": "1"})
+    assert "PRIVSECRET" not in out and "host1" in out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flt", ["systemProperties.value~x", "autoProperties.value:x", "customProperties[0].value:x"])
+async def test_filter_on_property_values_is_refused(upstream, flt):
+    upstream(lambda r: httpx.Response(200, json={"items": [], "total": 0}))
+    assert "invalid_argument" in await call("logicmonitor_get_device_list", {"filter": flt})
+
+
+def test_httpx_url_logging_is_off():
+    import logging
+    assert logging.getLogger("httpx").getEffectiveLevel() >= logging.WARNING
+
+
+@pytest.mark.asyncio
+async def test_more_secret_pair_names_and_fields_are_withheld(upstream):
+    names = ("snmpv3.privpass", "authpass", "cisco.enable", "psk", "rocommunity", "tls.pem", "keytab", "jwt", "ldap.bindpw")
+    doc = {"id": 1, "displayName": "h", "systemProperties": [{"name": n, "value": "PAIRSECRET"} for n in names] + [{"name": "system.hostname", "value": "host1"}],
+           "eriDiscoveryConfig": {"winCmdline": "PAIRSECRET"}, "raw_response": "PAIRSECRET"}
+    upstream(lambda r: httpx.Response(200, json=doc))
+    out = await call("logicmonitor_get_device_by_id", {"id": "1"})
+    assert "PAIRSECRET" not in out and "host1" in out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flt", [" systemProperties . value :a", "!systemProperties.value", "eriDiscoveryConfig.winCmdline:x"])
+async def test_filter_bypass_forms_are_refused(upstream, flt):
+    upstream(lambda r: httpx.Response(200, json={"items": [], "total": 0}))
+    assert "invalid_argument" in await call("logicmonitor_get_device_list", {"filter": flt})

@@ -109,8 +109,7 @@ def create_mcp_server(settings: Settings, check_grant=None) -> FastMCP:
             "pull that DataSource's collected data points. Before treating a "
             "missing alert as a false negative, check logicmonitor_get_sdts — "
             "it may be suppressed by an active maintenance window. All 15 "
-            "tools are read-only queries; there are no write/delete tools in "
-            "this service."
+            "tools are read-only queries."
         ),
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
         stateless_http=True,

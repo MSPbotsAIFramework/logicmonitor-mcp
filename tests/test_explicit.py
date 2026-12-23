@@ -58,7 +58,7 @@ def test_listed_only_with_the_header(rpc):
     before = tools(rpc("tools/list"))
     after = tools(rpc("tools/list", headers=OPEN))
     new = set(after) - set(before)
-    assert new == set(_ops("read")) and new
+    assert new == {o["name"] for o in OPS} and new
     assert all(after[n]["_meta"][explicit.MARK] is True for n in new)
     assert {n: after[n] for n in before} == before
     assert set(tools(rpc("tools/list"))) == set(before)
@@ -76,10 +76,18 @@ def test_a_generated_read_is_refused_without_the_header_and_runs_with_it(rpc):
     assert len(rpc.sent) <= 1
 
 
-@pytest.mark.parametrize("cls", ["write", "high_risk", "restricted_read"])
-def test_the_header_does_not_open_writes_or_sensitive_reads(rpc, cls):
+@pytest.mark.parametrize("cls", ["read", "restricted_read", "write", "high_risk"])
+def test_every_class_is_listed_only_with_the_header_and_marked(rpc, cls):
+    plain = tools(rpc("tools/list"))
     listed = tools(rpc("tools/list", headers=OPEN))
-    assert not set(_ops(cls)) & set(listed)
-    for name in _ops(cls):
-        assert rpc("tools/call", {"name": name, "arguments": {"confirm": True}}, OPEN)["isError"]
+    assert set(_ops(cls)) <= set(listed) and not set(_ops(cls)) & set(plain)
+    assert all(listed[n]["_meta"][explicit.MARK] is True for n in _ops(cls))
+    for name in _ops(cls)[:3]:
+        assert rpc("tools/call", {"name": name, "arguments": {}})["isError"]
     assert not rpc.sent
+
+
+def test_secret_tool_is_listed_with_the_header_only(rpc):
+    name = "logicmonitor_get_collector_download_token_by_id"
+    assert name in tools(rpc("tools/list", headers=OPEN)) and name not in tools(rpc("tools/list"))
+    assert tools(rpc("tools/list", headers=OPEN))[name]["description"].startswith("Returns a password / secret in plain text")

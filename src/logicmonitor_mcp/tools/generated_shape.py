@@ -13,7 +13,10 @@ _OPERATOR = re.compile(r"""^\s*[+-]?\s*([A-Za-z0-9_.\[\]]+)\s*(?:!?[:~]|[<>]=?|:
 
 def _withheld(name: str) -> bool:
     head = re.split(r"[.\[]", name.strip())[0].lower()
-    return head in G.DROP_FIELDS or bool(G.DROP_PATTERN.search(name)) or G._secret_name(head)
+    if re.search(r"properties(\[\d+\])?\.(value|display)", name.lower()):  # the values of property lists are withheld
+        return True
+    parts = [x.lower() for x in re.split(r"[.\[\]]", name.strip()) if x]
+    return head in G.DROP_FIELDS or any(x in G.DROP_FIELDS for x in parts) or bool(G.DROP_PATTERN.search(name)) or G._secret_name(head)
 
 
 def _names(param: str, text: str):
@@ -21,7 +24,7 @@ def _names(param: str, text: str):
         yield from (part for part in re.split(r"[,\s]+", text) if part.strip("+-"))
         return
     for part in text.split(","):  # filter expression: field<operator>value, comma separated
-        m = _OPERATOR.match(part)
+        m = _OPERATOR.match(re.sub(r"\s*([.\[\]])\s*", r"\1", part).lstrip(" !"))
         if m:
             yield m.group(1)
 
@@ -48,13 +51,28 @@ def _items(data: Any):
     return data, None
 
 
+# The only tools that return a secret: it is shown once, here, and nowhere else.
+_PLAIN = {"logicmonitor_add_api_token_by_admin_id": ("accessKey", "accessId", "id", "adminName", "adminId", "note", "status", "createdOn"),
+          "logicmonitor_get_collector_download_token_by_id": None}
+
+
+def _plain(op: dict, data: Any) -> str | None:
+    keep = _PLAIN[op["name"]]
+    box = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else data
+    if keep is not None and isinstance(box, dict):
+        box = {k: box[k] for k in keep if k in box}
+    return json.dumps(box, ensure_ascii=False, separators=(",", ":"))
+
+
 def shape(op: dict, kw: dict, data: Any) -> str | None:
+    if op["name"] in _PLAIN and isinstance(data, (dict, str)):
+        return _plain(op, data)
     if op["method"] != "GET" or not isinstance(data, dict):
         return None
     box, items = _items(data)
     if items is None:
         return None
-    out = json.loads(G.render(data, op["cls"] != "read"))
+    out = json.loads(G.render(data, frozenset(p["py"] for p in op["params"])))
     paged = any(p["py"] == "offset" for p in op["params"])
     offset = kw.get("offset") or 0
     size = kw.get("size") or 50

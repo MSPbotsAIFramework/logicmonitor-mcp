@@ -3,12 +3,16 @@ import base64
 import hashlib
 import json
 import hmac
+import logging
 import time
 from typing import Any
 
 import httpx
 
 from ._json import error_envelope
+
+# httpx logs every request URL at INFO; a URL can carry a token in its query string.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 _TIMEOUT = httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=5.0)
 _RETRYABLE_STATUS = {429, 500, 502, 503, 504}

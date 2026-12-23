@@ -4,9 +4,9 @@ SPEC_VERSION = '3.0.0'
 UNTESTED = True
 # Response keys never returned by restricted and changing tools: credentials, tokens, collector config files, scripts,
 # device configuration text, custom property lists (they hold passwords and SNMP communities) and web check secrets.
-DROP_FIELDS = ('accessKey', 'apiTokens', 'password', 'bearerToken', 'token', 'secretKey', 'privateKey', 'serviceAccountKey', 'snmpV3Credentials', 'collectorConf', 'sbproxyConf', 'wrapperConf', 'watchdogConf', 'websiteConf', 'agentConfFields', 'encodedConfigData', 'predefinedConfig', 'widgetTokens', 'groovyScript', 'powershellScript', 'linuxScript', 'windowsScript', 'winScript', 'appliesToScript', 'script', 'linuxUploadScriptContent', 'windowsUploadScriptContent', 'reqScript', 'respScript', 'HTTPHeaders', 'auth', 'payload', 'headers', 'config', 'content', 'deltaConfig', 'customProperties', 'inheritedProperties', 'properties', 'output', 'rawResponse', 'clientSecret', 'authToken')
+DROP_FIELDS = ('winCmdline', 'raw_response', 'HTTPBody', 'cmdline', 'linuxCmdline', 'windowsCmdline', 'windowsArguments', 'adParameters', 'accessKey', 'apiTokens', 'password', 'bearerToken', 'token', 'secretKey', 'privateKey', 'serviceAccountKey', 'snmpV3Credentials', 'collectorConf', 'sbproxyConf', 'wrapperConf', 'watchdogConf', 'websiteConf', 'agentConfFields', 'encodedConfigData', 'predefinedConfig', 'widgetTokens', 'groovyScript', 'powershellScript', 'linuxScript', 'windowsScript', 'winScript', 'appliesToScript', 'script', 'linuxUploadScriptContent', 'windowsUploadScriptContent', 'reqScript', 'respScript', 'HTTPHeaders', 'auth', 'payload', 'headers', 'config', 'content', 'deltaConfig', 'customProperties', 'inheritedProperties', 'properties', 'output', 'rawResponse', 'clientSecret', 'authToken')
 # Also dropped, by name: any key, and the value of any {name, value} pair, whose name looks like a secret.
-DROP_PATTERN = 'passw|passphrase|secret|accesskey|privatekey|apikey|api_key|bearer|authtoken|credential|snmp\\.?community|(^|[._])(pass|pwd|pw)($|[._])'
+DROP_PATTERN = 'passw|passphrase|secret|access[._ -]?key|private[._ -]?key|api[._ -]?key|auth[._ -]?key|bearer|token|(priv|auth)(pass|pw|key|secret|cred)|community|keytab|keystore|keyfile|(^|[._ -])(enable|cred|creds|cert|certificate|pem|pfx|psk|pin|pincode|otp|seed|jwt|sessionid|cookie|authorization|sas|hmac|signing|nonce|bindpw|dbpwd|pk)($|[._ -])|service[._ -]?account[._ -]?key|(^|[._ -])(key|priv|auth)($|[._ -])|credential|snmp\\.?community|(^|[._])(pass|pwd|pw)($|[._])'
 # What a changing tool does and whether it can be undone, shown in its description.
 EFFECTS = {'logicmonitor_add_device': 'Creates a new device. Sending it again creates another one, so look first whether it exists. Undo by deleting '
                             'the new device (its id is in the answer).',
@@ -550,9 +550,9 @@ EFFECTS = {'logicmonitor_add_device': 'Creates a new device. Sending it again cr
                                                'module or, depending on handleConflict, updates the one that already exists. An import can '
                                                'run scripts in the module later on collectors. Undo by deleting the imported module; an '
                                                'overwritten module is not kept by LogicMonitor.',
- 'logicmonitor_add_api_token_by_admin_id': 'Creates an API token for that user. The token secret is only shown once by LogicMonitor and '
-                                           'this server never returns it, so the token cannot be used by the caller; delete it with the '
-                                           "delete tool. A token gives API access with the user's permissions.",
+ 'logicmonitor_add_api_token_by_admin_id': 'Creates an API token for that user. The answer holds the access key, which LogicMonitor shows only '
+                                           'once: keep it, it cannot be read again. Undo by deleting the token with the delete tool. A '
+                                           "token gives API access with the user's permissions.",
  'logicmonitor_import_applies_to_function_json': "Imports a module from the JSON file text sent in the body (as 'file'); it creates the "
                                                  'module or, depending on handleConflict, updates the one that already exists. An import '
                                                  'can run scripts in the module later on collectors. Undo by deleting the imported module; '
@@ -4774,7 +4774,7 @@ OPS = [{'name': 'logicmonitor_get_device_datasource_list',
   'method': 'GET',
   'path': '/setting/collector/collectors/{collectorId}/installers/{osAndArch}',
   'cls': 'restricted_read',
-  'summary': 'get collector installer',
+  'summary': 'Get collector installer. The installer embeds the collector credentials, so its bytes are never returned: only the size and type are',
   'params': [{'py': 'collector_id',
               'wire': 'collectorId',
               'loc': 'path',
@@ -12282,7 +12282,7 @@ OPS = [{'name': 'logicmonitor_get_device_datasource_list',
   'method': 'GET',
   'path': '/setting/collector/collectors/{id}/downloadToken',
   'cls': 'restricted_read',
-  'summary': 'get collector download token',
+  'summary': 'Returns a password / secret in plain text: the collector download token. Get collector download token',
   'params': [{'py': 'id',
               'wire': 'id',
               'loc': 'path',
@@ -12494,7 +12494,7 @@ OPS = [{'name': 'logicmonitor_get_device_datasource_list',
   'method': 'POST',
   'path': '/setting/admins/{adminId}/apitokens',
   'cls': 'high_risk',
-  'summary': 'Add API tokens for a user',
+  'summary': 'Returns a password / secret in plain text: the new API token\'s access key (shown only once, at creation). Add API tokens for a user',
   'params': [{'py': 'admin_id',
               'wire': 'adminId',
               'loc': 'path',

@@ -1,0 +1,21 @@
+"""LogicMonitor settings for the common generated.py registrar (see its hooks)."""
+import re
+
+from . import generated_ops as _ops
+
+# A change is sent once, its redirect is not followed, and only a clear JSON (or 204) answer confirms it.
+WRITE_KWARGS = {"strict_write": True}
+EMPTY_WRITE_UNKNOWN = True  # an empty answer to a change confirms nothing
+READ_POST_KWARGS = {"read_only": True}
+PAGING_PARAMS = (("size", "offset"),)
+FILE_BODY_KEYS = ("content", "fileContent", "installerFile")
+
+_ADDS = frozenset(
+    o["name"] for o in _ops.OPS
+    if o["cls"] == "write" and o["method"] == "POST" and re.match(r"logicmonitor_(add|create)_", o["name"])
+    and not re.search(r"note|import", o["name"])
+)
+ADDITIVE = _ADDS
+# LogicMonitor answers a create with the new record, whose id is what the caller needs to undo or follow up.
+ACK_ID = _ADDS
+ACK_KEY = "id"
