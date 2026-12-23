@@ -83,7 +83,7 @@ class GatewayTokenMiddleware:
             _gateway_creds_var.reset(ctx_token)
 
 
-def create_mcp_server(settings: Settings) -> FastMCP:
+def create_mcp_server(settings: Settings, check_grant=None) -> FastMCP:
     """Build the FastMCP server instance and register all LogicMonitor tools."""
     # DNS-rebinding protection is a browser-oriented safeguard that rejects
     # non-localhost Host headers with 421. Disable it so the server works
@@ -109,8 +109,7 @@ def create_mcp_server(settings: Settings) -> FastMCP:
             "pull that DataSource's collected data points. Before treating a "
             "missing alert as a false negative, check logicmonitor_get_sdts — "
             "it may be suppressed by an active maintenance window. All 15 "
-            "tools are read-only queries; there are no write/delete tools in "
-            "this service."
+            "tools are read-only queries."
         ),
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
         stateless_http=True,
@@ -127,5 +126,9 @@ def create_mcp_server(settings: Settings) -> FastMCP:
     admin.register(mcp, client_factory)
     reports.register(mcp, client_factory)
     sdt.register(mcp, client_factory)
+
+    from .tools import generated, generated_shape
+
+    generated.register(mcp, client_factory, check_grant=check_grant, guard=generated_shape.guard, shape=generated_shape.shape)
 
     return mcp

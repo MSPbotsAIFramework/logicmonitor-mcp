@@ -1,13 +1,18 @@
 import asyncio
 import base64
 import hashlib
+import json
 import hmac
+import logging
 import time
 from typing import Any
 
 import httpx
 
 from ._json import error_envelope
+
+# httpx logs every request URL at INFO; a URL can carry a token in its query string.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 _TIMEOUT = httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=5.0)
 _RETRYABLE_STATUS = {429, 500, 502, 503, 504}
@@ -46,20 +51,48 @@ _STATUS_TO_CODE: dict[int, tuple[str, bool]] = {
 def _classify(status_code: int) -> tuple[str, bool]:
     if status_code in _STATUS_TO_CODE:
         return _STATUS_TO_CODE[status_code]
-    if status_code >= 500:
+    if status_code >= 500 or 300 <= status_code < 400:
         return "upstream_error", True
     return "invalid_argument", False
 
 
 class LogicMonitorError(Exception):
-    def __init__(self, status_code: int, message: str):
+    """``write`` marks a failed change: it is never reported as retryable, except a 429 (not carried out)."""
+
+    def __init__(self, status_code: int, message: str, *, write: bool = False, refused: bool | None = None):
         self.status_code = status_code
         self.message = message
+        self.write = write
+        # True when LogicMonitor is known not to have changed anything (a refusal, or a request that was never sent)
+        self.refused = refused
         super().__init__(f"LogicMonitor API error {status_code}: {message}")
 
+    @property
+    def retryable(self) -> bool:
+        return _classify(self.status_code)[1] and (not self.write or self.status_code == 429)
+
     def to_envelope(self) -> str:
-        code, retryable = _classify(self.status_code)
-        return error_envelope(code, self.message, retryable)
+        return error_envelope(_classify(self.status_code)[0], self.message, self.retryable)
+
+
+def _write_error(status_code: int, *, sent: bool = True, detail: str = "") -> LogicMonitorError:
+    """The error for a change that got no clear answer. It is sent once and never again."""
+    if not sent:
+        return LogicMonitorError(0, "Could not connect to LogicMonitor. The request was not sent.", write=True, refused=True)
+    what = f"LogicMonitor answered HTTP {status_code}" if status_code else "LogicMonitor did not answer"
+    if detail:
+        what += f" ({detail[:300]})"
+    return LogicMonitorError(
+        status_code,
+        f"Result unknown: {what}. The change may already have been carried out. "
+        "Check in LogicMonitor first; do not run it again before that.",
+        write=True,
+        refused=False,
+    )
+
+
+_RATE_LIMITED = "Not carried out: LogicMonitor is rate limiting. Wait a moment, then send it again."
+_NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 
 
 def _lmv1_auth_header(
@@ -111,7 +144,45 @@ class LogicMonitorClient:
     async def get(self, path: str, params: dict | None = None) -> Any:
         return await self._request("GET", path, params=params)
 
-    async def _request(self, method: str, path: str, params: dict | None = None) -> Any:
+    async def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict | None = None,
+        json_body: Any = None,
+        multipart_body: dict | None = None,
+        headers: dict[str, str] | None = None,
+        strict_write: bool = False,
+        read_only: bool = False,
+        **_unused: Any,
+    ) -> Any:
+        """Generic call for spec-generated tools (LogicMonitor API v3). The signed body is exactly the bytes sent.
+
+        Only a GET (or a read that needs POST) is retried; a change is sent once and its redirect is not followed."""
+        if not path.startswith("/"):
+            raise LogicMonitorError(400, "Invalid path")
+        body = None if json_body is None else json.dumps(json_body, separators=(",", ":"), ensure_ascii=False)
+        files = None
+        if multipart_body is not None:
+            if not isinstance(multipart_body, dict) or not multipart_body:
+                raise LogicMonitorError(400, 'The body must be an object such as {"file": "<file text>"}.')
+            ext = ".xml" if path.endswith("xml") else ".json"
+            files = {
+                k: ((f"import{ext}", str(v).encode("utf-8"), "application/xml" if ext == ".xml" else "application/json")
+                    if k == "file" else (None, str(v)))
+                for k, v in multipart_body.items()
+            }
+        return await self._request(
+            method, path, params=params, body=body, files=files, extra_headers={"X-Version": "3", **(headers or {})},
+            write=method != "GET" and not read_only, strict_write=strict_write, generic=True,
+        )
+
+    async def _request(
+        self, method: str, path: str, params: dict | None = None, body: str | None = None,
+        extra_headers: dict[str, str] | None = None, files: dict | None = None,
+        write: bool = False, strict_write: bool = False, generic: bool = False,
+    ) -> Any:
         client = _get_http_client()
         target = f"{self._base_url}{path}"
         clean = self._clean_params(params)
@@ -122,27 +193,49 @@ class LogicMonitorClient:
             # recomputed on every attempt — reusing an earlier attempt's
             # header would carry a stale timestamp and LogicMonitor would
             # reject it with a 401.
-            auth_header = _lmv1_auth_header(self._access_id, self._access_key, method, path)
+            auth_header = _lmv1_auth_header(self._access_id, self._access_key, method, path, body or "")
             headers = {
+                **(extra_headers or {}),
                 "Authorization": auth_header,
-                "Content-Type": "application/json",
                 "Accept": "application/json",
             }
+            if files is None:
+                headers["Content-Type"] = "application/json"
             try:
-                resp = await client.request(method, target, params=clean, headers=headers)
+                resp = await client.request(
+                    method, target, params=clean, headers=headers, follow_redirects=not write,
+                    **({} if body is None else {"content": body.encode("utf-8")}),
+                    **({} if files is None else {"files": files}),
+                )
             except httpx.RequestError as e:
                 last_exc = e
-                if attempt < _MAX_RETRIES:
+                if write:
+                    if isinstance(e, _NOT_SENT):
+                        raise _write_error(0, sent=False) from e
+                    raise _write_error(0, detail=type(e).__name__) from e
+                if attempt < _MAX_RETRIES and method == "GET":
                     await asyncio.sleep(min(2**attempt, _MAX_BACKOFF_SECONDS))
                     continue
                 raise LogicMonitorError(0, f"{e or type(e).__name__} (url={target})") from e
 
-            if resp.status_code in _RETRYABLE_STATUS and attempt < _MAX_RETRIES:
+            if not write and resp.status_code in _RETRYABLE_STATUS and attempt < _MAX_RETRIES and method == "GET":
                 await asyncio.sleep(self._retry_delay(resp, attempt))
                 continue
 
-            self._raise_for_status(resp)
-            return self._parse_body(resp)
+            if write and (resp.status_code >= 500 or resp.status_code == 408 or 300 <= resp.status_code < 400):
+                raise _write_error(resp.status_code, detail=self._error_text(resp))
+            if write and resp.status_code == 429:
+                raise LogicMonitorError(429, _RATE_LIMITED, write=True, refused=True)
+            self._raise_for_status(resp, write)
+            if write and strict_write:  # a generated change tool: only a clear answer confirms the change
+                if resp.status_code == 204:
+                    return {"no_content": True}
+                if resp.content:
+                    try:
+                        resp.json()
+                    except ValueError:
+                        raise _write_error(resp.status_code, detail="the answer was not JSON")
+            return self._parse_body(resp, generic)
 
         # Unreachable in practice (loop always returns or raises above), but
         # keeps type checkers happy and guards against future edits.
@@ -159,22 +252,34 @@ class LogicMonitorClient:
                 pass
         return min(2**attempt, _MAX_BACKOFF_SECONDS)
 
-    def _parse_body(self, resp: httpx.Response) -> Any:
+    def _parse_body(self, resp: httpx.Response, generic: bool = False) -> Any:
         if not resp.content:
             return None
         try:
             return resp.json()
         except ValueError:
-            return {"raw_response": resp.text}
+            if not generic:
+                return {"raw_response": resp.text}
+            ctype = resp.headers.get("content-type", "").split(";")[0].strip().lower()
+            if ctype.startswith("text/") or ctype in ("application/xml", "application/x-yaml"):
+                try:
+                    return {"raw_response": resp.content.decode("utf-8")}
+                except UnicodeDecodeError:
+                    pass
+            # a download (installer, archive): its bytes are never passed on
+            return {"downloaded_bytes": len(resp.content), "content_type": ctype or "unknown",
+                    "note": "Binary content is not returned by this server."}
 
-    def _raise_for_status(self, resp: httpx.Response) -> None:
+    @staticmethod
+    def _error_text(resp: httpx.Response) -> str:
+        try:
+            detail = resp.json()
+            if isinstance(detail, dict):
+                return str(detail.get("errorMessage") or detail.get("message") or detail)[:500]
+            return str(detail)[:500]
+        except ValueError:
+            return resp.text[:500]
+
+    def _raise_for_status(self, resp: httpx.Response, write: bool = False) -> None:
         if resp.status_code >= 400:
-            try:
-                detail = resp.json()
-                if isinstance(detail, dict):
-                    msg = detail.get("errorMessage") or detail.get("message") or str(detail)
-                else:
-                    msg = str(detail)
-            except ValueError:
-                msg = resp.text
-            raise LogicMonitorError(resp.status_code, str(msg)[:500])
+            raise LogicMonitorError(resp.status_code, self._error_text(resp), write=write, refused=True if write else None)
